@@ -1,0 +1,62 @@
+# A release from a tag (shell decision 152): every Spectra code repo calls
+# this from its own .github/workflows/release.yml when a v<x.y.z> tag is
+# pushed, or by hand with a tag to backfill one. The release's notes are that
+# version's section of the repo's CHANGELOG.md (git-cliff, `## 0.7.5 - date`),
+# else a line pointing at the file. Idempotent: an existing release gets its
+# notes refreshed; its assets (the shell's demo video) stay.
+# A release made with GITHUB_TOKEN starts no other workflow: a caller that
+# needs one after the release (the shell's demo.yml) calls it as a job.
+name: release
+"on":
+    workflow_call:
+        inputs:
+            tag:
+                description: the tag to release, v<x.y.z> (default the pushed tag)
+                type: string
+                required: false
+permissions: {}
+jobs:
+    release:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        concurrency:
+            group: release-${{ github.repository }}-${{ inputs.tag || github.ref_name }}
+            cancel-in-progress: false
+        env:
+            TAG: ${{ inputs.tag || github.ref_name }}
+            GH_TOKEN: ${{ github.token }}
+            REPO: ${{ github.repository }}
+        steps:
+            - name: the tag
+              run: |
+                  if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                    echo "::error::not a release tag: $TAG (v<x.y.z>)"
+                    exit 1
+                  fi
+            - name: the changelog at the tag
+              run: |
+                  gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/CHANGELOG.md?ref=$TAG" >CHANGELOG.md ||
+                    { echo "::warning::no CHANGELOG.md at $TAG"; : >CHANGELOG.md; }
+            - name: the notes
+              run: |
+                  v=${TAG#v}
+                  awk -v v="$v" '
+                    /^## / { if (on) exit; on = ($2 == v); next }
+                    on { print }
+                  ' CHANGELOG.md | sed -e '/./,$!d' >notes.md
+                  if ! grep -q '[^[:space:]]' notes.md; then
+                    echo "No changelog entry for $v; see [CHANGELOG.md](https://github.com/$REPO/blob/$TAG/CHANGELOG.md)." >notes.md
+                  fi
+                  cat notes.md
+            - name: create or update the release
+              run: |
+                  # Only the highest version is "latest" (a backfilled older tag is not).
+                  newest=$(gh api --paginate "repos/$REPO/tags" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+                  latest=false
+                  [ "$newest" != "$TAG" ] || latest=true
+                  if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+                    gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file notes.md --latest="$latest"
+                  else
+                    gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --notes-file notes.md --latest="$latest"
+                  fi
